@@ -33,6 +33,7 @@ import com.ued.universaltvremote.R
 import androidx.compose.ui.res.painterResource
 import androidx.compose.foundation.Image
 import androidx.compose.ui.draw.shadow
+import com.ued.universaltvremote.model.TvBrand
 
 @Composable
 fun ScanScreen(viewModel: MainViewModel, onConnected: () -> Unit, connectionState: ConnectionState? = null) {
@@ -41,6 +42,8 @@ fun ScanScreen(viewModel: MainViewModel, onConnected: () -> Unit, connectionStat
     val localConnectionState by viewModel.connectionState.collectAsState()
     val currentState = connectionState ?: localConnectionState
     var ipInput by remember { mutableStateOf("") }
+    var portInput by remember { mutableStateOf("8008") }
+    var selectedBrand by remember { mutableStateOf(TvBrand.ANDROID_TV) }
     var showManualEntry by remember { mutableStateOf(false) }
 
 
@@ -136,6 +139,8 @@ fun ScanScreen(viewModel: MainViewModel, onConnected: () -> Unit, connectionStat
 
                     if (showManualEntry) {
                         Spacer(Modifier.height(8.dp))
+
+                        // IP input
                         OutlinedTextField(
                             value = ipInput,
                             onValueChange = { ipInput = it },
@@ -144,22 +149,94 @@ fun ScanScreen(viewModel: MainViewModel, onConnected: () -> Unit, connectionStat
                             modifier = Modifier.fillMaxWidth(),
                             keyboardOptions = KeyboardOptions(
                                 keyboardType = KeyboardType.Number,
-                                imeAction = ImeAction.Done
+                                imeAction = ImeAction.Next
                             ),
-                            keyboardActions = KeyboardActions(onDone = {
-                                viewModel.connectToIp(ipInput)
-                            }),
                             colors = OutlinedTextFieldDefaults.colors(
                                 focusedBorderColor = CyanAccent,
                                 focusedLabelColor = CyanAccent,
                                 cursorColor = CyanAccent
+                            )
+                        )
+
+                        Spacer(Modifier.height(8.dp))
+
+                        // Port input
+                        OutlinedTextField(
+                            value = portInput,
+                            onValueChange = { portInput = it.filter { c -> c.isDigit() } },
+                            label = { Text("Port") },
+                            placeholder = { Text("e.g. 8008, 80, 3001") },
+                            modifier = Modifier.fillMaxWidth(),
+                            keyboardOptions = KeyboardOptions(
+                                keyboardType = KeyboardType.Number,
+                                imeAction = ImeAction.Done
                             ),
-                            trailingIcon = {
-                                IconButton(onClick = { viewModel.connectToIp(ipInput) }) {
-                                    Icon(Icons.Default.ArrowForward, "Connect", tint = CyanAccent)
+                            colors = OutlinedTextFieldDefaults.colors(
+                                focusedBorderColor = CyanAccent,
+                                focusedLabelColor = CyanAccent,
+                                cursorColor = CyanAccent
+                            )
+                        )
+
+                        Spacer(Modifier.height(8.dp))
+
+                        // Brand selector
+                        var brandExpanded by remember { mutableStateOf(false) }
+                        ExposedDropdownMenuBox(
+                            expanded = brandExpanded,
+                            onExpandedChange = { brandExpanded = !brandExpanded }
+                        ) {
+                            OutlinedTextField(
+                                value = selectedBrand.name.replace('_', ' '),
+                                onValueChange = {},
+                                readOnly = true,
+                                label = { Text("TV Brand") },
+                                trailingIcon = { ExposedDropdownMenuDefaults.TrailingIcon(expanded = brandExpanded) },
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .menuAnchor(),
+                                colors = OutlinedTextFieldDefaults.colors(
+                                    focusedBorderColor = CyanAccent,
+                                    focusedLabelColor = CyanAccent
+                                )
+                            )
+                            ExposedDropdownMenu(
+                                expanded = brandExpanded,
+                                onDismissRequest = { brandExpanded = false }
+                            ) {
+                                TvBrand.entries.filter { it != TvBrand.UNKNOWN }.forEach { brand ->
+                                    DropdownMenuItem(
+                                        text = { Text(brand.name.replace('_', ' ')) },
+                                        onClick = {
+                                            selectedBrand = brand
+                                            brandExpanded = false
+                                        }
+                                    )
                                 }
                             }
-                        )
+                        }
+
+                        Spacer(Modifier.height(12.dp))
+
+                        // Connect button
+                        Button(
+                            onClick = {
+                                val ip = ipInput.trim()
+                                val port = portInput.filter { it.isDigit() }.toIntOrNull() ?: 0
+                                if (ip.isNotBlank()) {
+                                    viewModel.connectToIp(ip, port, selectedBrand)
+                                }
+                            },
+                            modifier = Modifier.fillMaxWidth(),
+                            colors = ButtonDefaults.buttonColors(
+                                containerColor = CyanAccent,
+                                contentColor = NavyBackground
+                            )
+                        ) {
+                            Icon(Icons.Default.Cast, contentDescription = null, modifier = Modifier.size(18.dp))
+                            Spacer(Modifier.width(8.dp))
+                            Text("Connect", fontWeight = FontWeight.Bold)
+                        }
                     }
                 }
             }

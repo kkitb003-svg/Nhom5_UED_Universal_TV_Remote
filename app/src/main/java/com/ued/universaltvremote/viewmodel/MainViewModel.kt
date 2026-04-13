@@ -109,9 +109,17 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         showSnackbar("Connecting to ${device.name}...")
 
         connectJob = viewModelScope.launch {
-            val resolvedDevice = resolveDevice(device)
-            pendingConnectDevice = resolvedDevice
-            connectResolved(resolvedDevice)
+            try {
+                // Only resolve if brand is UNKNOWN or port is 0 (need auto-detection)
+                // If user explicitly provided brand and port, skip probing
+                val needsProbe = device.brand == TvBrand.UNKNOWN || device.port <= 0
+                val resolvedDevice = if (needsProbe) resolveDevice(device) else device
+                pendingConnectDevice = resolvedDevice
+                connectResolved(resolvedDevice)
+            } catch (e: Exception) {
+                showSnackbar("Connection failed: ${e.message}")
+                _connectionState.value = ConnectionState.Error("Connection error: ${e.message}")
+            }
         }
     }
 
@@ -255,10 +263,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         _snackbarMessage.value = null
     }
 
-    fun connectToIp(ipInput: String) {
+    fun connectToIp(ipInput: String, port: Int = 0, brand: TvBrand = TvBrand.UNKNOWN) {
         val ip = ipInput.trim()
         if (ip.isBlank()) return
-        connect(TvDevice(name = "TV ($ip)", ip = ip, brand = TvBrand.UNKNOWN))
+        val resolvedBrand = if (brand != TvBrand.UNKNOWN) brand else TvBrand.ANDROID_TV
+        val resolvedPort = if (port > 0) port else 0
+        connect(TvDevice(name = "TV ($ip)", ip = ip, port = resolvedPort, brand = resolvedBrand))
     }
 
     fun openUrlOnTv(url: String): Boolean {
@@ -324,9 +334,18 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         repository = newRepository
 
         repositoryJob = viewModelScope.launch {
-            newRepository.connectionState.collect { _connectionState.value = it }
+            try {
+                newRepository.connectionState.collect { _connectionState.value = it }
+            } catch (_: Exception) {
+                // Connection closed
+            }
         }
-        newRepository.connect(device)
+        try {
+            newRepository.connect(device)
+        } catch (e: Exception) {
+            showSnackbar("Connect error: ${e.message}")
+            _connectionState.value = ConnectionState.Error("Connection error: ${e.message}")
+        }
     }
 
     private fun upsertDiscoveredDevice(device: TvDevice) {

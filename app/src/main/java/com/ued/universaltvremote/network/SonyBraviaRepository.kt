@@ -123,36 +123,41 @@ class SonyBraviaRepository : TvRemoteRepository {
         _connectionState.value = ConnectionState.Connecting
 
         scope.launch {
-            // Step 1: Try Google TV / Cast protocol FIRST (modern Sony TVs 2019+)
-            val googleTvResult = tryGoogleTvProtocol(currentDevice!!)
-            if (googleTvResult != null) {
-                currentDevice = googleTvResult
-                activeProtocol = SonyProtocol.GOOGLE_TV
-                refreshRemoteControllerInfo(currentDevice!!.ip)
-                connectionEstablished = true
-                _connectionState.value = ConnectionState.Connected(currentDevice!!)
-                return@launch
-            }
-
-            // Step 2: Try legacy BRAVIA IP Control (older TVs that have PSK set up)
-            val legacyResult = tryLegacyBraviaControl(currentDevice!!)
-            when {
-                legacyResult is SonyConnectionResult.Connected -> {
-                    currentDevice = legacyResult.device
-                    activeProtocol = SonyProtocol.LEGACY_PSK
+            try {
+                // Step 1: Try Google TV / Cast protocol FIRST (modern Sony TVs 2019+)
+                val googleTvResult = tryGoogleTvProtocol(currentDevice!!)
+                if (googleTvResult != null) {
+                    currentDevice = googleTvResult
+                    activeProtocol = SonyProtocol.GOOGLE_TV
                     refreshRemoteControllerInfo(currentDevice!!.ip)
                     connectionEstablished = true
                     _connectionState.value = ConnectionState.Connected(currentDevice!!)
+                    return@launch
                 }
-                legacyResult is SonyConnectionResult.Error -> {
-                    _connectionState.value = ConnectionState.Error(legacyResult.message)
+
+                // Step 2: Try legacy BRAVIA IP Control (older TVs that have PSK set up)
+                val legacyResult = tryLegacyBraviaControl(currentDevice!!)
+                when {
+                    legacyResult is SonyConnectionResult.Connected -> {
+                        currentDevice = legacyResult.device
+                        activeProtocol = SonyProtocol.LEGACY_PSK
+                        refreshRemoteControllerInfo(currentDevice!!.ip)
+                        connectionEstablished = true
+                        _connectionState.value = ConnectionState.Connected(currentDevice!!)
+                    }
+                    legacyResult is SonyConnectionResult.Error -> {
+                        _connectionState.value = ConnectionState.Error(legacyResult.message)
+                    }
+                    else -> {
+                        _connectionState.value = ConnectionState.Error(
+                            "Không thể kết nối Sony TV. TV hiện đại (2019+) không hỗ trợ IP Control cũ. " +
+                                "Vui lòng đảm bảo TV đã bật 'Remote start' trong cài đặt mạng."
+                        )
+                    }
                 }
-                else -> {
-                    _connectionState.value = ConnectionState.Error(
-                        "Không thể kết nối Sony TV. TV hiện đại (2019+) không hỗ trợ IP Control cũ. " +
-                            "Vui lòng đảm bảo TV đã bật 'Remote start' trong cài đặt mạng."
-                    )
-                }
+            } catch (e: Exception) {
+                Log.e(TAG, "Connection error: ${e.message}", e)
+                _connectionState.value = ConnectionState.Error("Connection error: ${e.message}")
             }
         }
     }
