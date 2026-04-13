@@ -2,7 +2,9 @@ package com.ued.universaltvremote.ui
 
 import android.app.Activity
 import android.content.Context
+import android.content.Intent
 import android.media.projection.MediaProjectionManager
+import android.os.Build
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
@@ -24,6 +26,7 @@ import androidx.compose.material.icons.filled.DesktopWindows
 import androidx.compose.material.icons.filled.Info
 import androidx.compose.material.icons.filled.ScreenShare
 import androidx.compose.material.icons.filled.Stop
+import androidx.compose.material.icons.filled.Warning
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
@@ -43,7 +46,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
-import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import com.ued.universaltvremote.network.ConnectionState
 import com.ued.universaltvremote.network.ScreenMirrorServer
@@ -68,43 +71,71 @@ fun MirrorScreen(viewModel: MainViewModel) {
     val isConnected = connectionState is ConnectionState.Connected
     val device = (connectionState as? ConnectionState.Connected)?.device
 
-    val mirrorServer = remember { ScreenMirrorServer() }
+    var mirrorServer by remember { mutableStateOf<ScreenMirrorServer?>(null) }
     var isMirroring by remember { mutableStateOf(false) }
     var streamUrl by remember { mutableStateOf("") }
+    var isStarting by remember { mutableStateOf(false) }
+    var showHelp by remember { mutableStateOf(false) }
+    var errorMessage by remember { mutableStateOf<String?>(null) }
+
+    DisposableEffect(Unit) {
+        onDispose {
+            mirrorServer?.stop()
+            ScreenMirrorService.stop(context)
+        }
+    }
 
     val projectionLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.StartActivityForResult()
     ) { result ->
+        isStarting = false
+        errorMessage = null
         if (result.resultCode == Activity.RESULT_OK && result.data != null) {
             scope.launch {
                 try {
+                    // Start foreground service first
                     ScreenMirrorService.start(context)
                     waitForForegroundMirrorService()
 
-                    mirrorServer.startProjection(result.resultCode, result.data!!, context)
+                    // Create and start mirror server
+                    val server = ScreenMirrorServer()
+                    mirrorServer = server
+                    server.startProjection(result.resultCode, result.data!!, context)
 
                     val localIp = LocalNetworkAddressResolver.getPreferredIpv4Address(
                         context = context,
                         remoteIp = device?.ip
-                    ) ?: throw IllegalStateException("Could not resolve the phone's Wi-Fi IP address")
+                    ) ?: throw IllegalStateException("Could not resolve phone's Wi-Fi IP address")
 
                     streamUrl = "http://$localIp:8889/viewer"
                     isMirroring = true
-                    viewModel.openUrlOnTv(streamUrl)
-                    viewModel.showSnackbar("Screen mirroring started")
-                } catch (e: Exception) {
-                    mirrorServer.stop()
+                    val opened = viewModel.openUrlOnTv(streamUrl)
+                    if (!opened) {
+                        viewModel.showSnackbar("Mirror server started. Open browser on TV at: $streamUrl")
+                    } else {
+                        viewModel.showSnackbar("Screen mirroring started")
+                    }
+                } catch (e: SecurityException) {
+                    errorMessage = "Screen capture permission was denied. Please allow screen capture to use mirroring."
+                    viewModel.showSnackbar("Screen capture permission denied")
+                    mirrorServer?.stop()
                     ScreenMirrorService.stop(context)
+                } catch (e: IllegalStateException) {
+                    errorMessage = e.message ?: "Failed to start mirroring"
+                    viewModel.showSnackbar("Mirror error: ${e.message}")
+                    mirrorServer?.stop()
+                    ScreenMirrorService.stop(context)
+                } catch (e: Exception) {
+                    errorMessage = "Mirror error: ${e.message}"
                     viewModel.showSnackbar("Failed to start screen mirroring: ${e.message}")
+                    mirrorServer?.stop()
+                    ScreenMirrorService.stop(context)
                 }
             }
-        }
-    }
-
-    DisposableEffect(Unit) {
-        onDispose {
-            mirrorServer.stop()
+        } else {
+            // User cancelled
             ScreenMirrorService.stop(context)
+            viewModel.showSnackbar("Screen capture cancelled")
         }
     }
 
@@ -126,16 +157,76 @@ fun MirrorScreen(viewModel: MainViewModel) {
                     color = CyanAccent,
                     modifier = Modifier.weight(1f)
                 )
-                if (isMirroring) {
-                    Box(Modifier.size(10.dp).background(SuccessGreen, CircleShape))
-                    Spacer(Modifier.width(8.dp))
-                    Text("Live", style = MaterialTheme.typography.labelSmall, color = SuccessGreen, fontWeight = FontWeight.Bold)
-                }
+                Icon(
+                    Icons.Default.Info,
+                    "Help",
+                    tint = CyanAccent.copy(alpha = 0.7f),
+                    modifier = Modifier.size(24.dp)
+                )
             }
 
             if (!isConnected) {
                 NotConnectedPlaceholder(subtitle = "Connect to a TV to start screen mirroring")
                 return@Column
+            }
+
+            Spacer(Modifier.height(8.dp))
+
+            // Error message card
+            errorMessage?.let { error ->
+                Card(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 16.dp),
+                    colors = CardDefaults.cardColors(containerColor = ErrorRed.copy(alpha = 0.15f))
+                ) {
+                    Row(
+                        modifier = Modifier.padding(12.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Icon(Icons.Default.Warning, null, tint = ErrorRed, modifier = Modifier.size(20.dp))
+                        Spacer(Modifier.width(8.dp))
+                        Text(
+                            error,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = ErrorRed
+                        )
+                    }
+                }
+                Spacer(Modifier.height(8.dp))
+            }
+
+            // Mirror instructions
+            Card(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 16.dp),
+                colors = CardDefaults.cardColors(containerColor = SurfaceVariantDark.copy(alpha = 0.5f))
+            ) {
+                Column(Modifier.padding(12.dp)) {
+                    Text(
+                        "How it works:",
+                        style = MaterialTheme.typography.labelMedium,
+                        color = CyanAccent,
+                        fontWeight = FontWeight.Bold
+                    )
+                    Spacer(Modifier.height(4.dp))
+                    Text(
+                        "1. Tap 'Start Mirroring' - grant screen capture permission",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = OnSurfaceMuted
+                    )
+                    Text(
+                        "2. The TV browser opens and displays your screen",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = OnSurfaceMuted
+                    )
+                    Text(
+                        "3. Both devices must be on the same Wi-Fi network",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = OnSurfaceMuted
+                    )
+                }
             }
 
             Spacer(Modifier.height(16.dp))
@@ -175,7 +266,7 @@ fun MirrorScreen(viewModel: MainViewModel) {
                     Spacer(Modifier.height(16.dp))
 
                     Text(
-                        if (isMirroring) "Mirroring screen" else "Ready to mirror",
+                        if (isMirroring) "Mirroring active" else "Ready to mirror",
                         style = MaterialTheme.typography.titleMedium,
                         color = MaterialTheme.colorScheme.onSurface
                     )
@@ -184,17 +275,18 @@ fun MirrorScreen(viewModel: MainViewModel) {
 
                     if (isMirroring) {
                         Text(
-                            streamUrl,
+                            "Stream: $streamUrl",
                             style = MaterialTheme.typography.bodySmall,
                             color = OnSurfaceMuted,
                             maxLines = 1,
-                            overflow = TextOverflow.Ellipsis
+                            textAlign = TextAlign.Center
                         )
                     } else {
                         Text(
-                            "Tap to start streaming the phone screen to the TV browser",
+                            "Stream your phone screen to the TV browser",
                             style = MaterialTheme.typography.bodySmall,
-                            color = OnSurfaceMuted
+                            color = OnSurfaceMuted,
+                            textAlign = TextAlign.Center
                         )
                     }
 
@@ -203,20 +295,38 @@ fun MirrorScreen(viewModel: MainViewModel) {
                     if (!isMirroring) {
                         Button(
                             onClick = {
+                                errorMessage = null
+                                isStarting = true
                                 val manager = context.getSystemService(Context.MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
                                 projectionLauncher.launch(manager.createScreenCaptureIntent())
                             },
-                            colors = ButtonDefaults.buttonColors(containerColor = CyanAccent, contentColor = NavyBackground),
+                            enabled = !isStarting,
+                            colors = ButtonDefaults.buttonColors(
+                                containerColor = CyanAccent,
+                                contentColor = NavyBackground
+                            ),
                             modifier = Modifier.fillMaxWidth()
                         ) {
-                            Icon(Icons.Default.ScreenShare, null, modifier = Modifier.size(20.dp))
-                            Spacer(Modifier.width(8.dp))
-                            Text("Start Mirroring", fontWeight = FontWeight.Bold)
+                            if (isStarting) {
+                                androidx.compose.material3.CircularProgressIndicator(
+                                    modifier = Modifier.size(18.dp),
+                                    color = NavyBackground,
+                                    strokeWidth = 2.dp
+                                )
+                                Spacer(Modifier.width(8.dp))
+                            } else {
+                                Icon(Icons.Default.ScreenShare, null, modifier = Modifier.size(20.dp))
+                                Spacer(Modifier.width(8.dp))
+                            }
+                            Text(
+                                if (isStarting) "Starting..." else "Start Mirroring",
+                                fontWeight = FontWeight.Bold
+                            )
                         }
                     } else {
                         Button(
                             onClick = {
-                                mirrorServer.stop()
+                                mirrorServer?.stop()
                                 ScreenMirrorService.stop(context)
                                 isMirroring = false
                                 streamUrl = ""
@@ -255,27 +365,6 @@ fun MirrorScreen(viewModel: MainViewModel) {
                 }
             }
 
-            Spacer(Modifier.height(12.dp))
-
-            Card(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(horizontal = 16.dp),
-                shape = RoundedCornerShape(16.dp),
-                colors = CardDefaults.cardColors(containerColor = SurfaceVariantDark.copy(alpha = 0.5f))
-            ) {
-                Row(Modifier.padding(16.dp), verticalAlignment = Alignment.Top) {
-                    Icon(Icons.Default.Info, null, tint = CyanAccent.copy(alpha = 0.6f), modifier = Modifier.size(20.dp))
-                    Spacer(Modifier.width(8.dp))
-                    Text(
-                        "Screen mirroring captures the phone screen and streams it to the TV browser. " +
-                            "Audio is not mirrored and both devices must stay on the same Wi-Fi network.",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = OnSurfaceMuted
-                    )
-                }
-            }
-
             Spacer(Modifier.height(80.dp))
         }
     }
@@ -295,7 +384,7 @@ private fun SpecRow(label: String, value: String) {
 }
 
 private suspend fun waitForForegroundMirrorService() {
-    repeat(20) {
+    repeat(30) {
         if (ScreenMirrorService.isRunning) return
         delay(100L)
     }

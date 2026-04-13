@@ -134,13 +134,24 @@ class AndroidTvRepository : TvRemoteRepository {
     override suspend fun openUrlViaBrowser(url: String): Boolean = withContext(Dispatchers.IO) {
         val device = currentDevice ?: return@withContext false
         val port = adbPort ?: return@withContext false
+
         val escapedUrl = url.replace("'", "'\\''")
 
-        executeAdbCommand(
+        // Method 1: Try am start with VIEW intent
+        val result = executeAdbCommand(
             device.ip,
             port,
             "am start -a android.intent.action.VIEW -d '$escapedUrl'"
-        ) != null
+        )
+        if (result != null) return@withContext true
+
+        // Method 2: Try opening via input + browser launch
+        executeAdbCommand(
+            device.ip,
+            port,
+            "am start -a android.intent.action.VIEW -d \"$escapedUrl\""
+        )
+        result != null
     }
 
     override suspend fun getDeviceInfo(ip: String, port: Int): TvDevice? {

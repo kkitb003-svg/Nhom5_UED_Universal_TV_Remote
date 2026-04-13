@@ -33,24 +33,38 @@ import java.util.concurrent.ConcurrentHashMap
 class TvDiscoveryService(private val context: Context) {
 
     companion object {
+        private const val TAG = "TvDiscoveryService"
         private const val SSDP_ADDRESS = "239.255.255.250"
         private const val SSDP_PORT = 1900
-        private const val DEFAULT_SCAN_DURATION_MS = 12_000L
+        private const val DEFAULT_SCAN_DURATION_MS = 15_000L
         private const val SOCKET_TIMEOUT_MS = 600
         private val SEARCH_TARGETS = listOf(
             "urn:samsung.com:device:RemoteControlReceiver:1",
             "roku:ecp",
             "urn:dial-multiscreen-org:service:dial:1",
-            "urn:schemas-upnp-org:device:MediaRenderer:1"
+            "urn:schemas-upnp-org:device:MediaRenderer:1",
+            "urn:dial-multiscreen-org:service:dial:1",
+            "urn:google.com:service:Android TV Remote:1",
+            "urn:bravia-remote-control:service:RemoteControl:1"
         )
         private val PORT_PROBES = listOf(
             8001 to TvBrand.SAMSUNG,
+            8002 to TvBrand.SAMSUNG,
             3001 to TvBrand.LG,
             3000 to TvBrand.LG,
             8060 to TvBrand.ROKU,
             80 to TvBrand.SONY,
             8008 to TvBrand.ANDROID_TV,
-            8009 to TvBrand.ANDROID_TV
+            8009 to TvBrand.ANDROID_TV,
+            8443 to TvBrand.ANDROID_TV,
+            9000 to TvBrand.ANDROID_TV,
+            9001 to TvBrand.ANDROID_TV,
+            6466 to TvBrand.ANDROID_TV,
+            6467 to TvBrand.ANDROID_TV,
+            7345 to TvBrand.VIZIO,
+            36669 to TvBrand.VIDAA,
+            8080 to TvBrand.FIRE_TV,
+            5555 to TvBrand.ANDROID_TV
         )
     }
 

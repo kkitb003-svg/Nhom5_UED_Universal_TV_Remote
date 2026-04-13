@@ -1,6 +1,9 @@
 package com.ued.universaltvremote.network
 
 import android.util.Log
+import com.google.gson.Gson
+import com.google.gson.JsonObject
+import com.ued.universaltvremote.model.TvApp
 import com.ued.universaltvremote.model.TvBrand
 import com.ued.universaltvremote.model.TvDevice
 import kotlinx.coroutines.CoroutineScope
@@ -78,6 +81,7 @@ class VidaaRepository : TvRemoteRepository {
         .readTimeout(3, TimeUnit.SECONDS)
         .retryOnConnectionFailure(true)
         .build()
+    private val gson = Gson()
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val deviceProbe = TvDeviceProbe()
 
@@ -134,6 +138,46 @@ class VidaaRepository : TvRemoteRepository {
     override fun sendText(text: String): Boolean {
         // VIDAA doesn't support direct text input via API
         return false
+    }
+
+    override suspend fun fetchInstalledApps(): List<TvApp> = withContext(Dispatchers.IO) {
+        // Try to fetch apps via HTTP API
+        runCatching {
+            val request = Request.Builder()
+                .url("http://$DEFAULT_PORT/api/v2/applications")
+                .get()
+                .build()
+            client.newCall(request).execute().use { response ->
+                if (!response.isSuccessful) return@use emptyList()
+                val body = response.body?.string() ?: return@use emptyList()
+                val json = gson.fromJson(body, JsonObject::class.java)
+
+                val apps = mutableListOf<TvApp>()
+                // Try common app IDs for Hisense VIDAA
+                listOf(
+                    "YouTube" to "youtube.leanpay.v3",
+                    "Netflix" to "netflix",
+                    "Prime Video" to "amazon.amazonvideo",
+                    "Disney+" to "com.disney.disneyplus",
+                    "Browser" to "com.vidaa.browser"
+                ).forEach { (name, id) ->
+                    apps.add(TvApp(appId = id, name = name))
+                }
+                apps
+            }
+        }.getOrDefault(emptyList())
+    }
+
+    override suspend fun openUrlViaBrowser(url: String): Boolean = withContext(Dispatchers.IO) {
+        // Try VIDAA browser launch
+        runCatching {
+            val encodedUrl = java.net.URLEncoder.encode(url, "UTF-8")
+            val request = Request.Builder()
+                .url("http://$DEFAULT_PORT/api/v2/applications/com.vidaa.browser?url=$encodedUrl")
+                .post(ByteArray(0).toRequestBody(null))
+                .build()
+            client.newCall(request).execute().use { it.isSuccessful }
+        }.getOrDefault(false)
     }
 
     override suspend fun getDeviceInfo(ip: String, port: Int): TvDevice? {

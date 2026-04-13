@@ -99,6 +99,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    fun clearInstalledApps() {
+        _installedApps.value = emptyList()
+    }
+
     fun connect(device: TvDevice) {
         connectJob?.cancel()
         pendingConnectDevice = device
@@ -257,18 +261,22 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         connect(TvDevice(name = "TV ($ip)", ip = ip, brand = TvBrand.UNKNOWN))
     }
 
-    fun openUrlOnTv(url: String) {
+    fun openUrlOnTv(url: String): Boolean {
         if (connectionState.value !is ConnectionState.Connected) {
             showSnackbar("TV chưa kết nối")
-            return
+            return false
         }
 
-        viewModelScope.launch {
-            val success = repository?.openUrlViaBrowser(url) == true
-            if (!success) {
-                showSnackbar("TV này không hỗ trợ mở URL trực tiếp")
+        var success = false
+        runCatching {
+            kotlinx.coroutines.runBlocking {
+                success = repository?.openUrlViaBrowser(url) == true
             }
         }
+        if (!success) {
+            showSnackbar("TV này không hỗ trợ mở URL trực tiếp")
+        }
+        return success
     }
 
     override fun onCleared() {

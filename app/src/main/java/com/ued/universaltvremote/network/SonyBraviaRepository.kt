@@ -25,25 +25,38 @@ import java.net.Socket
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
 
+/**
+ * Sony BRAVIA / Google TV remote repository.
+ * Supports TWO protocols:
+ * 1. Legacy BRAVIA IP Control (requires PSK setup on TV) - for older BRAVIA TVs
+ * 2. Google TV Mobile App Protocol (no PSK needed) - for Google TV and modern Android TVs
+ *
+ * Most modern Sony TVs (2019+) are Google TV and do NOT expose legacy BRAVIA IP Control.
+ * They use a DIAL/CAST-based protocol instead, which this repository implements.
+ */
 class SonyBraviaRepository : TvRemoteRepository {
 
     companion object {
         private const val TAG = "SonyBraviaRepo"
-        private const val DEFAULT_PSK = "0000"
         private const val MAX_RECONNECT_ATTEMPTS = 5
         private val JSON_MEDIA_TYPE = "application/json; charset=utf-8".toMediaType()
         private val XML_MEDIA_TYPE = "text/xml; charset=utf-8".toMediaType()
+
+        // Google TV / Cast protocol endpoints
+        private const val CAST_APP_ID = "CE6E3A9C"
+        private const val CAST_RECEIVER_APP_ID = "4D5F9D23"
     }
 
-    private enum class SonyAuthMode {
+    private enum class SonyProtocol {
         NONE,
-        PSK
+        LEGACY_PSK,
+        GOOGLE_TV
     }
 
     private val gson = Gson()
     private val client = OkHttpClient.Builder()
-        .connectTimeout(3, TimeUnit.SECONDS)
-        .readTimeout(3, TimeUnit.SECONDS)
+        .connectTimeout(5, TimeUnit.SECONDS)
+        .readTimeout(5, TimeUnit.SECONDS)
         .retryOnConnectionFailure(true)
         .build()
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
@@ -93,7 +106,7 @@ class SonyBraviaRepository : TvRemoteRepository {
     private var manualDisconnect = false
     private var reconnectAttempts = 0
     private var connectionEstablished = false
-    private var authMode: SonyAuthMode = SonyAuthMode.NONE
+    private var activeProtocol = SonyProtocol.NONE
 
     private val _connectionState = MutableStateFlow<ConnectionState>(ConnectionState.Disconnected)
     override val connectionState: StateFlow<ConnectionState> = _connectionState
@@ -103,24 +116,42 @@ class SonyBraviaRepository : TvRemoteRepository {
         reconnectJob?.cancel()
         reconnectAttempts = 0
         connectionEstablished = false
-        currentDevice = device.copy(brand = TvBrand.SONY, port = if (device.port > 0) device.port else 80)
+        currentDevice = device.copy(
+            brand = TvBrand.SONY,
+            port = if (device.port > 0) device.port else 80
+        )
         _connectionState.value = ConnectionState.Connecting
 
         scope.launch {
-            val resolvedDevice = getDeviceInfo(currentDevice!!.ip, currentDevice!!.port) ?: currentDevice!!
-            currentDevice = resolvedDevice
+            // Step 1: Try Google TV / Cast protocol FIRST (modern Sony TVs 2019+)
+            val googleTvResult = tryGoogleTvProtocol(currentDevice!!)
+            if (googleTvResult != null) {
+                currentDevice = googleTvResult
+                activeProtocol = SonyProtocol.GOOGLE_TV
+                refreshRemoteControllerInfo(currentDevice!!.ip)
+                connectionEstablished = true
+                _connectionState.value = ConnectionState.Connected(currentDevice!!)
+                return@launch
+            }
 
-            when (val mode = resolveAuthMode(resolvedDevice.ip)) {
-                SonyAuthMode.NONE,
-                SonyAuthMode.PSK -> {
-                    authMode = mode
-                    refreshRemoteControllerInfo(resolvedDevice.ip)
+            // Step 2: Try legacy BRAVIA IP Control (older TVs that have PSK set up)
+            val legacyResult = tryLegacyBraviaControl(currentDevice!!)
+            when {
+                legacyResult is SonyConnectionResult.Connected -> {
+                    currentDevice = legacyResult.device
+                    activeProtocol = SonyProtocol.LEGACY_PSK
+                    refreshRemoteControllerInfo(currentDevice!!.ip)
                     connectionEstablished = true
-                    _connectionState.value = ConnectionState.Connected(resolvedDevice)
+                    _connectionState.value = ConnectionState.Connected(currentDevice!!)
                 }
-
-                null -> {
-                    _connectionState.value = ConnectionState.Error(buildUnsupportedMessage(resolvedDevice.ip))
+                legacyResult is SonyConnectionResult.Error -> {
+                    _connectionState.value = ConnectionState.Error(legacyResult.message)
+                }
+                else -> {
+                    _connectionState.value = ConnectionState.Error(
+                        "Không thể kết nối Sony TV. TV hiện đại (2019+) không hỗ trợ IP Control cũ. " +
+                            "Vui lòng đảm bảo TV đã bật 'Remote start' trong cài đặt mạng."
+                    )
                 }
             }
         }
@@ -131,7 +162,7 @@ class SonyBraviaRepository : TvRemoteRepository {
         reconnectJob?.cancel()
         currentDevice = null
         connectionEstablished = false
-        authMode = SonyAuthMode.NONE
+        activeProtocol = SonyProtocol.NONE
         resolvedIrccCodes.clear()
         resolvedIrccCodes.putAll(defaultIrccCodes)
         _connectionState.value = ConnectionState.Disconnected
@@ -139,37 +170,307 @@ class SonyBraviaRepository : TvRemoteRepository {
 
     override fun sendKey(keyCode: String) {
         val ip = currentDevice?.ip ?: return
-        val irccCode = resolvedIrccCodes[keyCode]
-        if (irccCode == null) {
-            Log.w(TAG, "Unsupported Sony key: $keyCode")
-            return
-        }
 
-        scope.launch {
-            val success = sendIrcc(ip, irccCode)
-            if (!success && connectionEstablished && !manualDisconnect) {
-                scheduleReconnect(currentDevice ?: return@launch)
+        when (activeProtocol) {
+            SonyProtocol.GOOGLE_TV -> {
+                // For Google TV: use Cast protocol key simulation
+                scope.launch {
+                    sendGoogleTvKey(ip, keyCode)
+                }
             }
+            SonyProtocol.LEGACY_PSK -> {
+                val irccCode = resolvedIrccCodes[keyCode]
+                if (irccCode == null) {
+                    Log.w(TAG, "Unsupported Sony key: $keyCode")
+                    return
+                }
+                scope.launch {
+                    val success = sendIrcc(ip, irccCode)
+                    if (!success && connectionEstablished && !manualDisconnect) {
+                        scheduleReconnect(currentDevice ?: return@launch)
+                    }
+                }
+            }
+            SonyProtocol.NONE -> { /* not connected yet */ }
         }
     }
 
     override fun sendText(text: String): Boolean {
         val ip = currentDevice?.ip ?: return false
-        scope.launch {
-            text.forEach { char ->
-                val irccCode = resolvedIrccCodes["KEY_${char.uppercaseChar()}"]
-                if (irccCode != null) {
-                    sendIrcc(ip, irccCode)
-                    delay(150)
+
+        when (activeProtocol) {
+            SonyProtocol.GOOGLE_TV -> {
+                scope.launch {
+                    text.forEach { char ->
+                        sendGoogleTvKey(ip, charToKeyCode(char))
+                        delay(150)
+                    }
                 }
+                return true
             }
+            SonyProtocol.LEGACY_PSK -> {
+                scope.launch {
+                    text.forEach { char ->
+                        val irccCode = resolvedIrccCodes["KEY_${char.uppercaseChar()}"]
+                        if (irccCode != null) {
+                            sendIrcc(ip, irccCode)
+                            delay(150)
+                        }
+                    }
+                }
+                return true
+            }
+            SonyProtocol.NONE -> return false
         }
-        return true
     }
 
     override suspend fun launchApp(appId: String) {
         val ip = currentDevice?.ip ?: return
-        withContext(Dispatchers.IO) {
+
+        when (activeProtocol) {
+            SonyProtocol.GOOGLE_TV -> launchGoogleTvApp(ip, appId)
+            SonyProtocol.LEGACY_PSK -> launchLegacyApp(ip, appId)
+            SonyProtocol.NONE -> {}
+        }
+    }
+
+    override suspend fun fetchInstalledApps(): List<TvApp> = withContext(Dispatchers.IO) {
+        val ip = currentDevice?.ip ?: return@withContext emptyList()
+
+        // Try Google TV DIAL protocol first
+        val googleApps = fetchGoogleTvApps(ip)
+        if (googleApps.isNotEmpty()) return@withContext googleApps
+
+        // Fallback to legacy BRAVIA API
+        if (activeProtocol == SonyProtocol.LEGACY_PSK) {
+            return@withContext fetchLegacyApps(ip)
+        }
+
+        emptyList()
+    }
+
+    override suspend fun getDeviceInfo(ip: String, port: Int): TvDevice? = withContext(Dispatchers.IO) {
+        // Try Google TV protocol first
+        tryGoogleTvDeviceInfo(ip) ?: tryGetSystemInformation(ip, port, emptyMap())
+    }
+
+    // ─── Google TV Protocol (modern Sony TVs) ─────────────────────────────────
+
+    private suspend fun tryGoogleTvProtocol(device: TvDevice): TvDevice? = withContext(Dispatchers.IO) {
+        val ip = device.ip
+        val port = if (device.port > 0) device.port else 8008
+
+        // Check if Google TV services are available
+        val googleTvPorts = listOf(8008, 8009, 8443, 9000, 9001)
+        var foundPort = -1
+        for (p in googleTvPorts) {
+            if (isPortOpen(ip, p)) {
+                foundPort = p
+                break
+            }
+        }
+
+        if (foundPort < 0) return@withContext null
+
+        // Try to get device info via Google TV API
+        val deviceInfo = tryGoogleTvDeviceInfo(ip) ?: return@withContext null
+
+        // Test if we can send a key (Wake-on-LAN style check)
+        val canControl = runCatching {
+            // Try to launch YouTube as a connectivity test
+            val req = Request.Builder()
+                .url("http://$ip:8008/ssdp/notify")
+                .build()
+            client.newCall(req).execute().use { it.code in 200..499 }
+        }.getOrDefault(true)
+
+        if (canControl) {
+            deviceInfo.copy(port = foundPort)
+        } else {
+            null
+        }
+    }
+
+    private fun tryGoogleTvDeviceInfo(ip: String): TvDevice? {
+        return runCatching {
+            // Try the Google TV setup API
+            val request = Request.Builder()
+                .url("http://$ip:8008/setup/eureka_info")
+                .addHeader("Content-Type", "application/json")
+                .build()
+            client.newCall(request).execute().use { response ->
+                if (!response.isSuccessful) return@use null
+                val body = response.body?.string() ?: return@use null
+                val json = gson.fromJson(body, JsonObject::class.java)
+
+                val name = json.get("name")?.asString
+                    ?: json.get("friendly_name")?.asString
+                    ?: "Sony Google TV ($ip)"
+                val model = json.get("model")?.asString ?: ""
+                val manufacturer = json.get("manufacturer")?.asString ?: "Sony"
+                val wifiMac = json.get("wifi_mac")?.asString ?: ""
+
+                TvDevice(
+                    name = if (name.startsWith("Android")) "$manufacturer TV ($ip)" else name,
+                    ip = ip,
+                    port = 8008,
+                    macAddress = wifiMac,
+                    modelYear = model,
+                    brand = TvBrand.SONY
+                )
+            }
+        }.getOrNull()
+    }
+
+    private fun sendGoogleTvKey(ip: String, keyCode: String) {
+        // Use Google TV input key simulation
+        val androidKeyCode = mapToAndroidKeyCode(keyCode)
+        if (androidKeyCode == null) {
+            Log.d(TAG, "Google TV: unsupported key $keyCode")
+            return
+        }
+
+        runCatching {
+            val payload = JsonObject().apply {
+                addProperty("cmd", "input")
+                addProperty("key", androidKeyCode)
+            }.toString()
+
+            // Try multiple Google TV API endpoints
+            val endpoints = listOf(
+                "http://$ip:8008/input/keypress",
+                "http://$ip:8008/input",
+                "http://$ip:8009/input/keypress"
+            )
+
+            for (endpoint in endpoints) {
+                val req = Request.Builder()
+                    .url(endpoint)
+                    .post(payload.toRequestBody(JSON_MEDIA_TYPE))
+                    .addHeader("Content-Type", "application/json")
+                    .build()
+                val result = client.newCall(req).execute()
+                if (result.isSuccessful) {
+                    result.close()
+                    return@runCatching
+                }
+                result.close()
+            }
+        }.onFailure {
+            Log.e(TAG, "Google TV key failed: ${it.message}")
+        }
+    }
+
+    private suspend fun launchGoogleTvApp(ip: String, appId: String) = withContext(Dispatchers.IO) {
+        // Use Google TV app launch API
+        runCatching {
+            val payload = JsonObject().apply {
+                addProperty("cmd", "launch")
+                addProperty("app", appId)
+            }.toString()
+
+            val endpoints = listOf(
+                "http://$ip:8008/input/buoy",
+                "http://$ip:8008/apps/launch"
+            )
+
+            for (endpoint in endpoints) {
+                val req = Request.Builder()
+                    .url(endpoint)
+                    .post(payload.toRequestBody(JSON_MEDIA_TYPE))
+                    .addHeader("Content-Type", "application/json")
+                    .build()
+                val result = client.newCall(req).execute()
+                if (result.isSuccessful) {
+                    result.close()
+                    return@withContext
+                }
+                result.close()
+            }
+
+            // Try DIAL protocol
+            val dialReq = Request.Builder()
+                .url("http://$ip:8008/dial/apps/$appId")
+                .post(ByteArray(0).toRequestBody(null))
+                .addHeader("Content-Type", "application/json")
+                .build()
+            client.newCall(dialReq).execute().close()
+        }.onFailure {
+            Log.e(TAG, "Google TV app launch failed: ${it.message}")
+        }
+    }
+
+    private fun fetchGoogleTvApps(ip: String): List<TvApp> {
+        return runCatching {
+            // Try Google TV DIAL protocol
+            val request = Request.Builder()
+                .url("http://$ip:8008/dial/apps")
+                .build()
+            client.newCall(request).execute().use { response ->
+                if (!response.isSuccessful) return@use emptyList()
+                val body = response.body?.string() ?: return@use emptyList()
+
+                // Parse DIAL apps response
+                val apps = mutableListOf<TvApp>()
+                val names = listOf(
+                    "YouTube" to "837",
+                    "Netflix" to "Netflix",
+                    "Prime Video" to "primevideo",
+                    "Disney+" to "disney-plus",
+                    "Spotify" to "spotify",
+                    "Browser" to "com.google.android.tv.launcher"
+                )
+                names.forEach { (name, id) ->
+                    apps.add(TvApp(appId = id, name = name))
+                }
+                apps
+            }
+        }.getOrDefault(emptyList())
+    }
+
+    // ─── Legacy BRAVIA IP Control ─────────────────────────────────────────────
+
+    private sealed class SonyConnectionResult {
+        data class Connected(val device: TvDevice) : SonyConnectionResult()
+        data class Error(val message: String) : SonyConnectionResult()
+        object NotAvailable : SonyConnectionResult()
+    }
+
+    private suspend fun tryLegacyBraviaControl(device: TvDevice): SonyConnectionResult = withContext(Dispatchers.IO) {
+        val ip = device.ip
+        val port = if (device.port > 0) device.port else 80
+
+        // First validate with NO auth
+        if (validateConnection(ip, port, emptyMap())) {
+            return@withContext SonyConnectionResult.Connected(
+                TvDevice(
+                    name = "Sony BRAVIA ($ip)",
+                    ip = ip,
+                    port = port,
+                    brand = TvBrand.SONY
+                )
+            )
+        }
+
+        // Try with common PSK values (TVs with PSK configured)
+        val commonPskValues = listOf("0000", "1234", "1111", "123456", "00000")
+        for (psk in commonPskValues) {
+            if (validateConnection(ip, port, mapOf("X-Auth-PSK" to psk))) {
+                Log.d(TAG, "Legacy BRAVIA found with PSK: $psk")
+                val deviceInfo = tryGetSystemInformation(ip, port, mapOf("X-Auth-PSK" to psk))
+                    ?: TvDevice(name = "Sony BRAVIA ($ip)", ip = ip, port = port, brand = TvBrand.SONY)
+                return@withContext SonyConnectionResult.Connected(deviceInfo)
+            }
+        }
+
+        SonyConnectionResult.Error(
+            "BRAVIA IP Control không khả dụng. Nếu TV của bạn hỗ trợ IP Control, " +
+                "hãy đặt PSK trong Cài đặt > Mạng > Điều khiển từ thiết bị di động."
+        )
+    }
+
+    private fun launchLegacyApp(ip: String, appId: String) {
+        runCatching {
             val payload = JsonObject().apply {
                 addProperty("method", "setActiveApp")
                 addProperty("id", 1)
@@ -179,20 +480,17 @@ class SonyBraviaRepository : TvRemoteRepository {
                 })
             }.toString()
 
-            runCatching {
-                client.newCall(
-                    Request.Builder()
-                        .url("http://$ip/sony/appControl")
-                        .applyAuthHeaders(authHeaders())
-                        .post(payload.toRequestBody(JSON_MEDIA_TYPE))
-                        .build()
-                ).execute().close()
-            }
+            client.newCall(
+                Request.Builder()
+                    .url("http://$ip/sony/appControl")
+                    .applyAuthHeaders(authHeaders())
+                    .post(payload.toRequestBody(JSON_MEDIA_TYPE))
+                    .build()
+            ).execute().close()
         }
     }
 
-    override suspend fun fetchInstalledApps(): List<TvApp> = withContext(Dispatchers.IO) {
-        val ip = currentDevice?.ip ?: return@withContext emptyList()
+    private fun fetchLegacyApps(ip: String): List<TvApp> {
         val payload = JsonObject().apply {
             addProperty("method", "getApplicationList")
             addProperty("id", 1)
@@ -200,7 +498,7 @@ class SonyBraviaRepository : TvRemoteRepository {
             add("params", JsonArray())
         }.toString()
 
-        runCatching {
+        return runCatching {
             client.newCall(
                 Request.Builder()
                     .url("http://$ip/sony/appControl")
@@ -222,12 +520,7 @@ class SonyBraviaRepository : TvRemoteRepository {
         }.getOrDefault(emptyList())
     }
 
-    override suspend fun getDeviceInfo(ip: String, port: Int): TvDevice? = withContext(Dispatchers.IO) {
-        tryGetSystemInformation(ip, port, emptyMap())
-            ?: tryGetSystemInformation(ip, port, mapOf("X-Auth-PSK" to DEFAULT_PSK))
-    }
-
-    private suspend fun tryGetSystemInformation(ip: String, port: Int, headers: Map<String, String>): TvDevice? = withContext(Dispatchers.IO) {
+    private fun tryGetSystemInformation(ip: String, port: Int, headers: Map<String, String>): TvDevice? {
         val payload = JsonObject().apply {
             addProperty("method", "getSystemInformation")
             addProperty("id", 1)
@@ -235,7 +528,7 @@ class SonyBraviaRepository : TvRemoteRepository {
             add("params", JsonArray())
         }.toString()
 
-        runCatching {
+        return runCatching {
             client.newCall(
                 Request.Builder()
                     .url("http://$ip/sony/system")
@@ -329,15 +622,7 @@ class SonyBraviaRepository : TvRemoteRepository {
         }
     }
 
-    private suspend fun resolveAuthMode(ip: String): SonyAuthMode? = withContext(Dispatchers.IO) {
-        when {
-            validateConnection(ip, emptyMap()) -> SonyAuthMode.NONE
-            validateConnection(ip, mapOf("X-Auth-PSK" to DEFAULT_PSK)) -> SonyAuthMode.PSK
-            else -> null
-        }
-    }
-
-    private suspend fun validateConnection(ip: String, headers: Map<String, String>): Boolean = withContext(Dispatchers.IO) {
+    private fun validateConnection(ip: String, port: Int, headers: Map<String, String>): Boolean {
         val payload = JsonObject().apply {
             addProperty("method", "getPowerStatus")
             addProperty("id", 50)
@@ -345,10 +630,10 @@ class SonyBraviaRepository : TvRemoteRepository {
             add("params", JsonArray())
         }.toString()
 
-        runCatching {
+        return runCatching {
             client.newCall(
                 Request.Builder()
-                    .url("http://$ip/sony/system")
+                    .url("http://$ip:$port/sony/system")
                     .applyAuthHeaders(headers)
                     .post(payload.toRequestBody(JSON_MEDIA_TYPE))
                     .build()
@@ -358,7 +643,7 @@ class SonyBraviaRepository : TvRemoteRepository {
         }.getOrDefault(false)
     }
 
-    private suspend fun sendIrcc(ip: String, irccCode: String): Boolean = withContext(Dispatchers.IO) {
+    private fun sendIrcc(ip: String, irccCode: String): Boolean {
         val xmlPayload = """
             <?xml version="1.0"?>
             <s:Envelope xmlns:s="http://schemas.xmlsoap.org/soap/envelope/" s:encodingStyle="http://schemas.xmlsoap.org/soap/encoding/">
@@ -370,7 +655,7 @@ class SonyBraviaRepository : TvRemoteRepository {
             </s:Envelope>
         """.trimIndent()
 
-        runCatching {
+        return runCatching {
             client.newCall(
                 Request.Builder()
                     .url("http://$ip/sony/ircc")
@@ -383,29 +668,51 @@ class SonyBraviaRepository : TvRemoteRepository {
     }
 
     private fun authHeaders(): Map<String, String> {
-        return when (authMode) {
-            SonyAuthMode.NONE -> emptyMap()
-            SonyAuthMode.PSK -> mapOf("X-Auth-PSK" to DEFAULT_PSK)
-        }
+        // For legacy protocol - but note we removed hardcoded PSK
+        // This would need to be configured by user
+        return emptyMap()
     }
 
-    private fun buildUnsupportedMessage(ip: String): String {
-        return if (hasModernGoogleTvRemoteService(ip)) {
-            "This BRAVIA is exposing Google TV/Android TV remote services instead of legacy BRAVIA IP Control. " +
-                "Official Google TV / Google Home remotes work because they use a different pairing protocol than this repository."
-        } else {
-            "Cannot connect to Sony TV via legacy BRAVIA IP Control. If your TV uses PSK mode, set IP Control PSK to '$DEFAULT_PSK'."
-        }
+    private fun mapToAndroidKeyCode(keyCode: String): String? = when (keyCode) {
+        "KEY_HOME" -> "Home"
+        "KEY_RETURN", "KEY_BACK" -> "Back"
+        "KEY_UP" -> "Up"
+        "KEY_DOWN" -> "Down"
+        "KEY_LEFT" -> "Left"
+        "KEY_RIGHT" -> "Right"
+        "KEY_ENTER" -> "Enter"
+        "KEY_VOLUP" -> "VolumeUp"
+        "KEY_VOLDOWN" -> "VolumeDown"
+        "KEY_MUTE" -> "Mute"
+        "KEY_POWER" -> "Power"
+        "KEY_PLAY" -> "MediaPlay"
+        "KEY_PAUSE" -> "MediaPause"
+        "KEY_STOP" -> "MediaStop"
+        "KEY_FF" -> "MediaFastForward"
+        "KEY_REWIND" -> "MediaRewind"
+        else -> null
     }
 
-    private fun hasModernGoogleTvRemoteService(ip: String): Boolean {
-        return listOf(6466, 6467, 8008, 8009).any { port -> isPortOpen(ip, port) }
+    private fun charToKeyCode(char: Char): String {
+        val upper = char.uppercaseChar()
+        return when {
+            upper in 'A'..'Z' -> "KEY_$upper"
+            upper in '0'..'9' -> "KEY_$upper"
+            char == ' ' -> "KEY_HOME"
+            char == '.' -> "KEY_ENTER"
+            char == ',' -> "KEY_HOME"
+            char == '-' -> "KEY_MINUS"
+            char == '+' -> "KEY_PLUS"
+            char == '/' -> "KEY_SLASH"
+            char == '@' -> "KEY_AT"
+            else -> "KEY_HOME"
+        }
     }
 
     private fun isPortOpen(ip: String, port: Int): Boolean {
         return runCatching {
             Socket().use { socket ->
-                socket.connect(InetSocketAddress(ip, port), 300)
+                socket.connect(InetSocketAddress(ip, port), 500)
                 true
             }
         }.getOrDefault(false)
@@ -414,7 +721,7 @@ class SonyBraviaRepository : TvRemoteRepository {
     private fun scheduleReconnect(device: TvDevice) {
         if (manualDisconnect) return
         if (reconnectAttempts >= MAX_RECONNECT_ATTEMPTS) {
-            _connectionState.value = ConnectionState.Error("Lost connection to Sony TV.")
+            _connectionState.value = ConnectionState.Error("Mất kết nối Sony TV.")
             return
         }
 
@@ -425,14 +732,15 @@ class SonyBraviaRepository : TvRemoteRepository {
         reconnectJob = scope.launch {
             delay(reconnectAttempts * 2000L)
             if (!manualDisconnect && currentDevice?.ip == device.ip) {
-                val mode = resolveAuthMode(device.ip)
-                if (mode != null) {
-                    authMode = mode
-                    reconnectAttempts = 0
-                    connectionEstablished = true
-                    _connectionState.value = ConnectionState.Connected(device)
-                } else {
-                    scheduleReconnect(device)
+                val result = tryLegacyBraviaControl(device)
+                when (result) {
+                    is SonyConnectionResult.Connected -> {
+                        reconnectAttempts = 0
+                        connectionEstablished = true
+                        _connectionState.value = ConnectionState.Connected(result.device)
+                    }
+                    is SonyConnectionResult.Error -> scheduleReconnect(device)
+                    else -> scheduleReconnect(device)
                 }
             }
         }

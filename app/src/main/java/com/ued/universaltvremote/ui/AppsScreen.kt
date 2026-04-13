@@ -31,10 +31,18 @@ fun AppsScreen(viewModel: MainViewModel) {
     val isLoadingApps by viewModel.isLoadingApps.collectAsState()
     val isConnected = connectionState is ConnectionState.Connected
     val device = (connectionState as? ConnectionState.Connected)?.device
+    var lastDeviceIp by remember { mutableStateOf<String?>(null) }
 
     LaunchedEffect(isConnected, device?.ip) {
-        if (isConnected && installedApps.isEmpty()) {
-            viewModel.fetchApps()
+        if (isConnected && device != null) {
+            // Refresh apps when connecting to a (new) device
+            if (lastDeviceIp != device.ip) {
+                lastDeviceIp = device.ip
+                viewModel.clearInstalledApps()
+                viewModel.fetchApps()
+            }
+        } else {
+            lastDeviceIp = null
         }
     }
 
@@ -44,7 +52,6 @@ fun AppsScreen(viewModel: MainViewModel) {
             .background(NavyBackground)
     ) {
         Column(modifier = Modifier.fillMaxSize()) {
-            // Header
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -53,7 +60,10 @@ fun AppsScreen(viewModel: MainViewModel) {
             ) {
                 Text("Apps", style = MaterialTheme.typography.titleLarge, color = CyanAccent, modifier = Modifier.weight(1f))
                 IconButton(
-                    onClick = { viewModel.fetchApps() },
+                    onClick = {
+                        viewModel.clearInstalledApps()
+                        viewModel.fetchApps()
+                    },
                     modifier = Modifier.background(SurfaceVariantDark, CircleShape)
                 ) {
                     Icon(Icons.Default.Refresh, "Refresh", tint = CyanAccent)
@@ -70,7 +80,13 @@ fun AppsScreen(viewModel: MainViewModel) {
                     Column(horizontalAlignment = Alignment.CenterHorizontally) {
                         CircularProgressIndicator(color = CyanAccent)
                         Spacer(Modifier.height(12.dp))
-                        Text("Loading apps from TV…", color = OnSurfaceMuted)
+                        Text("Loading apps from TV...", color = OnSurfaceMuted)
+                        Spacer(Modifier.height(8.dp))
+                        Text(
+                            "Please wait, this may take a few seconds",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = OnSurfaceMuted.copy(alpha = 0.6f)
+                        )
                     }
                 }
                 return@Column
@@ -83,8 +99,18 @@ fun AppsScreen(viewModel: MainViewModel) {
                         Spacer(Modifier.height(12.dp))
                         Text("No apps found", color = OnSurfaceMuted, style = MaterialTheme.typography.titleMedium)
                         Spacer(Modifier.height(8.dp))
+                        Text(
+                            "This TV may not support app listing,\nor apps may not be available.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = OnSurfaceMuted.copy(alpha = 0.7f),
+                            textAlign = TextAlign.Center
+                        )
+                        Spacer(Modifier.height(16.dp))
                         Button(
-                            onClick = { viewModel.fetchApps() },
+                            onClick = {
+                                viewModel.clearInstalledApps()
+                                viewModel.fetchApps()
+                            },
                             colors = ButtonDefaults.buttonColors(containerColor = CyanAccent, contentColor = NavyBackground)
                         ) {
                             Icon(Icons.Default.Refresh, null, modifier = Modifier.size(16.dp))
@@ -139,7 +165,6 @@ fun AppGridItem(app: TvApp, iconUrl: String?, onClick: () -> Unit) {
                     contentScale = ContentScale.Crop,
                 )
             }
-            // Icon always shown as background; AsyncImage overlays when loaded
             Icon(Icons.Default.GridView, null, tint = CyanAccent.copy(alpha = 0.3f), modifier = Modifier.size(28.dp))
         }
         Spacer(Modifier.height(6.dp))

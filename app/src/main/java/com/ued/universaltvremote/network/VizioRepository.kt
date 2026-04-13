@@ -164,6 +164,27 @@ class VizioRepository : TvRemoteRepository {
         }.getOrDefault(emptyList())
     }
 
+    override suspend fun openUrlViaBrowser(url: String): Boolean = withContext(Dispatchers.IO) {
+        val ip = currentDevice?.ip ?: return@withContext false
+        // Try SmartCast browser API
+        runCatching {
+            val payload = JsonObject().apply {
+                addProperty("URL", url)
+            }.toString()
+            httpPost("http://$ip:$smartCastPort/browser/open", payload)
+        }.getOrDefault(false)
+    }
+
+    private suspend fun httpPost(url: String, body: String): Boolean = withContext(Dispatchers.IO) {
+        runCatching {
+            val builder = Request.Builder()
+                .url(url)
+                .post(body.toRequestBody(JSON_MEDIA_TYPE))
+            if (authToken.isNotBlank()) builder.addHeader("AUTH", authToken)
+            client.newCall(builder.build()).execute().use { it.isSuccessful }
+        }.getOrDefault(false)
+    }
+
     override suspend fun getDeviceInfo(ip: String, port: Int): TvDevice? {
         return deviceProbe.detectDevice(
             ip = ip,

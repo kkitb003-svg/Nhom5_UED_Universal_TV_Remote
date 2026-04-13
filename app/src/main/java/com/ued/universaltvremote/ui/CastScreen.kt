@@ -26,6 +26,7 @@ import androidx.compose.material.icons.filled.Image
 import androidx.compose.material.icons.filled.Info
 import androidx.compose.material.icons.filled.Stop
 import androidx.compose.material.icons.filled.Videocam
+import androidx.compose.material.icons.filled.Warning
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
@@ -71,6 +72,7 @@ fun CastScreen(viewModel: MainViewModel) {
     var selectedMimeType by remember { mutableStateOf("") }
     var isCasting by remember { mutableStateOf(false) }
     var castUrl by remember { mutableStateOf("") }
+    var showCastHelp by remember { mutableStateOf(false) }
 
     val mediaServer = remember { LocalMediaServer(context.contentResolver) }
 
@@ -108,6 +110,9 @@ fun CastScreen(viewModel: MainViewModel) {
                     color = CyanAccent,
                     modifier = Modifier.weight(1f)
                 )
+                IconButton(onClick = { showCastHelp = !showCastHelp }) {
+                    Icon(Icons.Default.Info, "Help", tint = CyanAccent.copy(alpha = 0.7f))
+                }
                 if (isCasting) {
                     Box(
                         modifier = Modifier
@@ -117,6 +122,30 @@ fun CastScreen(viewModel: MainViewModel) {
                     Spacer(Modifier.width(8.dp))
                     Text("Casting", style = MaterialTheme.typography.labelSmall, color = SuccessGreen)
                 }
+            }
+
+            if (showCastHelp) {
+                Card(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 16.dp),
+                    colors = CardDefaults.cardColors(containerColor = SurfaceVariantDark.copy(alpha = 0.5f))
+                ) {
+                    Column(Modifier.padding(12.dp)) {
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Icon(Icons.Default.Warning, null, tint = CyanAccent, modifier = Modifier.size(16.dp))
+                            Spacer(Modifier.width(8.dp))
+                            Text("How to cast:", style = MaterialTheme.typography.labelMedium, color = CyanAccent, fontWeight = FontWeight.Bold)
+                        }
+                        Spacer(Modifier.height(6.dp))
+                        Text("1. Select a photo or video from your phone", style = MaterialTheme.typography.bodySmall, color = OnSurfaceMuted)
+                        Text("2. Tap 'Cast to TV' - the TV browser will open", style = MaterialTheme.typography.bodySmall, color = OnSurfaceMuted)
+                        Text("3. The TV must be on the same Wi-Fi network", style = MaterialTheme.typography.bodySmall, color = OnSurfaceMuted)
+                        Spacer(Modifier.height(4.dp))
+                        Text("Note: Some TV brands may not support browser-based casting.", style = MaterialTheme.typography.bodySmall, color = OnSurfaceMuted.copy(alpha = 0.7f))
+                    }
+                }
+                Spacer(Modifier.height(8.dp))
             }
 
             if (!isConnected) {
@@ -224,9 +253,16 @@ fun CastScreen(viewModel: MainViewModel) {
 
                                 mediaServer.setMedia(uri, selectedMimeType)
                                 mediaServer.start()
+                                // Preview URL that TV will open
                                 castUrl = "http://$localIp:8888/preview"
                                 isCasting = true
-                                viewModel.openUrlOnTv(castUrl)
+
+                                // Open preview page on TV via browser
+                                val opened = viewModel.openUrlOnTv(castUrl)
+                                if (!opened) {
+                                    // Try alternative browser opening
+                                    viewModel.openUrlOnTv("http://$localIp:8888/")
+                                }
                                 viewModel.showSnackbar("Casting media to TV...")
                             },
                             enabled = selectedUri != null,
@@ -240,19 +276,35 @@ fun CastScreen(viewModel: MainViewModel) {
                             Spacer(Modifier.width(8.dp))
                             Text("Cast to TV", fontWeight = FontWeight.Bold)
                         }
+                        if (device != null) {
+                            Spacer(Modifier.height(8.dp))
+                            Text(
+                                "Opens TV browser at: http://phone-ip:8888/preview",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = OnSurfaceMuted.copy(alpha = 0.6f)
+                            )
+                        }
                     } else {
                         Column {
                             Row(verticalAlignment = Alignment.CenterVertically) {
                                 Box(Modifier.size(10.dp).background(SuccessGreen, CircleShape))
                                 Spacer(Modifier.width(8.dp))
                                 Text(
-                                    "Playing: $castUrl",
-                                    style = MaterialTheme.typography.bodySmall,
+                                    "Casting: $selectedFileName",
+                                    style = MaterialTheme.typography.bodyMedium,
                                     color = SuccessGreen,
                                     maxLines = 1,
                                     overflow = TextOverflow.Ellipsis
                                 )
                             }
+                            Spacer(Modifier.height(4.dp))
+                            Text(
+                                "Stream URL: $castUrl",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = OnSurfaceMuted,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
                             Spacer(Modifier.height(12.dp))
                             Button(
                                 onClick = {

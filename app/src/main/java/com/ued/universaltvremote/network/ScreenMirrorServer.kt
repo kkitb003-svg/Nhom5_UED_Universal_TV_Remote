@@ -1,5 +1,6 @@
 package com.ued.universaltvremote.network
 
+import android.util.Log
 import android.content.Context
 import android.content.Intent
 import android.graphics.Bitmap
@@ -26,6 +27,8 @@ import java.net.Socket
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.math.max
+
+private const val TAG = "ScreenMirrorServer"
 
 /**
  * Captures the phone screen via MediaProjection API and streams it as
@@ -61,62 +64,82 @@ class ScreenMirrorServer(
     private var captureHeight = 1280
     private var captureDpi = 160
 
+    private var startedAt = 0L
+
     fun startProjection(
         resultCode: Int,
         data: Intent,
         context: Context
     ) {
-        stop()
+        try {
+            stop()
+        } catch (_: Exception) { }
 
-        val projectionManager = context.getSystemService(Context.MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
-        mediaProjection = projectionManager.getMediaProjection(resultCode, data)
-            ?: throw IllegalStateException("MediaProjection permission was not granted")
+        try {
+            android.util.Log.d("ScreenMirror", "Starting projection...")
 
-        configureCaptureMetrics(context)
+            val projectionManager = context.getSystemService(Context.MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
+            mediaProjection = projectionManager.getMediaProjection(resultCode, data)
+                ?: throw IllegalStateException("MediaProjection permission was not granted")
 
-        imageThread = HandlerThread("screen_mirror_capture").apply { start() }
-        imageHandler = Handler(imageThread!!.looper)
+            android.util.Log.d("ScreenMirror", "Projection acquired")
 
-        imageReader = ImageReader.newInstance(captureWidth, captureHeight, PixelFormat.RGBA_8888, 2).apply {
-            setOnImageAvailableListener({ reader ->
-                if (!processingFrame.compareAndSet(false, true)) {
-                    reader.acquireLatestImage()?.close()
-                    return@setOnImageAvailableListener
-                }
+            configureCaptureMetrics(context)
 
-                val image = reader.acquireLatestImage()
-                if (image == null) {
-                    processingFrame.set(false)
-                    return@setOnImageAvailableListener
-                }
+            imageThread = HandlerThread("screen_mirror_capture").apply { start() }
+            imageHandler = Handler(imageThread!!.looper)
 
-                try {
-                    val bitmap = imageToBitmap(image)
-                    val output = ByteArrayOutputStream()
-                    bitmap.compress(Bitmap.CompressFormat.JPEG, 55, output)
-                    latestJpeg = output.toByteArray()
-                    bitmap.recycle()
-                } finally {
-                    image.close()
-                    processingFrame.set(false)
-                }
-            }, imageHandler)
+            imageReader = ImageReader.newInstance(captureWidth, captureHeight, PixelFormat.RGBA_8888, 2).apply {
+                setOnImageAvailableListener({ reader ->
+                    if (!processingFrame.compareAndSet(false, true)) {
+                        reader.acquireLatestImage()?.close()
+                        return@setOnImageAvailableListener
+                    }
+
+                    val image = reader.acquireLatestImage()
+                    if (image == null) {
+                        processingFrame.set(false)
+                        return@setOnImageAvailableListener
+                    }
+
+                    try {
+                        val bitmap = imageToBitmap(image)
+                        val output = ByteArrayOutputStream()
+                        bitmap.compress(Bitmap.CompressFormat.JPEG, 55, output)
+                        latestJpeg = output.toByteArray()
+                        bitmap.recycle()
+                    } catch (e: Exception) {
+                        android.util.Log.e("ScreenMirror", "Frame capture error: ${e.message}")
+                    } finally {
+                        image.close()
+                        processingFrame.set(false)
+                    }
+                }, imageHandler)
+            }
+
+            virtualDisplay = mediaProjection?.createVirtualDisplay(
+                "ScreenMirror",
+                captureWidth,
+                captureHeight,
+                captureDpi,
+                DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR,
+                imageReader?.surface,
+                null,
+                imageHandler
+            ) ?: throw IllegalStateException("Could not create virtual display")
+
+            android.util.Log.d("ScreenMirror", "Virtual display created: ${captureWidth}x${captureHeight}")
+
+            isStreaming = true
+            startedAt = System.currentTimeMillis()
+            startServer()
+            startBroadcastLoop()
+            android.util.Log.d("ScreenMirror", "Screen mirror server started on port $port")
+        } catch (e: Exception) {
+            android.util.Log.e("ScreenMirror", "Failed to start projection: ${e.message}")
+            stop()
+            throw e
         }
-
-        virtualDisplay = mediaProjection?.createVirtualDisplay(
-            "ScreenMirror",
-            captureWidth,
-            captureHeight,
-            captureDpi,
-            DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR,
-            imageReader?.surface,
-            null,
-            imageHandler
-        ) ?: throw IllegalStateException("Could not create virtual display")
-
-        isStreaming = true
-        startServer()
-        startBroadcastLoop()
     }
 
     private fun configureCaptureMetrics(context: Context) {
@@ -137,13 +160,14 @@ class ScreenMirrorServer(
             try {
                 serverSocket = ServerSocket().apply {
                     reuseAddress = true
-                    bind(InetSocketAddress("0.0.0.0", port))
+                    bind(InetSocketAddress("0.0.0.0", port), 1)
                 }
-                while (isActive) {
+                while (isActive && isStreaming) {
                     val client = runCatching { serverSocket?.accept() }.getOrNull() ?: break
                     launch { handleClient(client) }
                 }
-            } catch (_: Exception) {
+            } catch (e: Exception) {
+                Log.e(TAG, "Server failed to start: ${e.message}")
             }
         }
     }
@@ -265,16 +289,21 @@ class ScreenMirrorServer(
 
     fun stop() {
         isStreaming = false
-        broadcastJob?.cancel()
-        serverJob?.cancel()
-        clients.forEach { runCatching { it.close() } }
+        try { broadcastJob?.cancel() } catch (_: Exception) {}
+        try { serverJob?.cancel() } catch (_: Exception) {}
+
+        val clientsCopy = clients.toList()
         clients.clear()
-        runCatching { serverSocket?.close() }
-        runCatching { imageReader?.setOnImageAvailableListener(null, null) }
-        virtualDisplay?.release()
-        imageReader?.close()
-        mediaProjection?.stop()
-        imageThread?.quitSafely()
+        clientsCopy.forEach { out ->
+            try { out.close() } catch (_: Exception) {}
+        }
+
+        try { serverSocket?.close() } catch (_: Exception) {}
+        try { imageReader?.setOnImageAvailableListener(null, null) } catch (_: Exception) {}
+        try { virtualDisplay?.release() } catch (_: Exception) {}
+        try { imageReader?.close() } catch (_: Exception) {}
+        try { mediaProjection?.stop() } catch (_: Exception) {}
+        try { imageThread?.quitSafely() } catch (_: Exception) {}
 
         serverSocket = null
         virtualDisplay = null

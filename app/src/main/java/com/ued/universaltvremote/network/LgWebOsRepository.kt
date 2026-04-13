@@ -31,6 +31,19 @@ import javax.net.ssl.SSLContext
 import javax.net.ssl.TrustManager
 import javax.net.ssl.X509TrustManager
 
+/**
+ * LG webOS Smart TV remote repository.
+ *
+ * IMPORTANT - First time pairing:
+ * When you connect for the first time, the TV will show a popup asking
+ * "Allow connection from [device name]?" - you MUST approve this on the TV.
+ * If the popup doesn't appear, go to TV Settings > Connection > LG Connect Apps
+ * and enable it.
+ *
+ * For older webOS 1.x TVs, the popup may not appear automatically and you need
+ * to enable the setting first. For webOS 3.0+ (2017+), the pairing popup appears
+ * automatically when a connection is attempted.
+ */
 class LgWebOsRepository(private val context: Context) : TvRemoteRepository {
 
     companion object {
@@ -38,6 +51,7 @@ class LgWebOsRepository(private val context: Context) : TvRemoteRepository {
         private const val PORT_SECURE = 3001
         private const val PORT_LEGACY = 3000
         private const val MAX_RECONNECT_ATTEMPTS = 5
+        private const val PAIRING_TIMEOUT_MS = 20_000L
     }
 
     private val gson = Gson()
@@ -81,6 +95,8 @@ class LgWebOsRepository(private val context: Context) : TvRemoteRepository {
     private var reconnectJob: Job? = null
     private var reconnectAttempts = 0
     private val pendingRequests = ConcurrentHashMap<String, (JsonObject?) -> Unit>()
+    private var savedClientKey: String? = null
+    private var isFirstConnection = true
 
     override fun connect(device: TvDevice) {
         disconnectSockets(clearState = false)
@@ -88,6 +104,7 @@ class LgWebOsRepository(private val context: Context) : TvRemoteRepository {
         reconnectJob?.cancel()
         reconnectAttempts = 0
         connectionEstablished = false
+        savedClientKey = prefs.getString("lg_key_${device.ip}", null)
 
         val preferredPort = when (device.port) {
             PORT_LEGACY, PORT_SECURE -> device.port
@@ -96,6 +113,7 @@ class LgWebOsRepository(private val context: Context) : TvRemoteRepository {
         val normalizedDevice = device.copy(port = preferredPort, brand = TvBrand.LG)
         currentDevice = normalizedDevice
         _connectionState.value = ConnectionState.Connecting
+        isFirstConnection = savedClientKey == null
 
         val ports = buildList {
             add(preferredPort)
@@ -151,6 +169,7 @@ class LgWebOsRepository(private val context: Context) : TvRemoteRepository {
             "KEY_9" -> sendButtonOrPointer("9")
             "KEY_FF" -> sendButtonOrPointer("FASTFORWARD")
             "KEY_REWIND" -> sendButtonOrPointer("REWIND")
+            "KEY_DEL" -> sendButtonOrPointer("DELETE")
             else -> sendButtonOrPointer(keyCode.removePrefix("KEY_"))
         }
     }
@@ -172,10 +191,11 @@ class LgWebOsRepository(private val context: Context) : TvRemoteRepository {
     override suspend fun fetchInstalledApps(): List<TvApp> {
         val socket = webSocket ?: return emptyList()
         val requestId = "req_${reqId++}"
-        val result = kotlinx.coroutines.suspendCancellableCoroutine<List<TvApp>> { continuation ->
+        return kotlinx.coroutines.suspendCancellableCoroutine { continuation ->
             pendingRequests[requestId] = { responsePayload ->
                 val apps = mutableListOf<TvApp>()
                 runCatching {
+                    // webOS 3.0+ returns "launchPoints"
                     val launchPoints = responsePayload?.getAsJsonArray("launchPoints")
                         ?: responsePayload?.getAsJsonArray("appList")
                     launchPoints?.forEach { element ->
@@ -203,15 +223,13 @@ class LgWebOsRepository(private val context: Context) : TvRemoteRepository {
                 }.toString()
             )
 
-            // Timeout fallback
             scope.launch {
-                delay(5000)
+                delay(8000)
                 pendingRequests.remove(requestId)?.let {
                     continuation.resumeWith(Result.success(emptyList()))
                 }
             }
         }
-        return result
     }
 
     override suspend fun openUrlViaBrowser(url: String): Boolean {
@@ -234,9 +252,17 @@ class LgWebOsRepository(private val context: Context) : TvRemoteRepository {
 
     private fun attemptConnection(device: TvDevice, ports: List<Int>, index: Int) {
         if (index >= ports.size) {
-            _connectionState.value = ConnectionState.Error(
-                "Could not connect to LG webOS TV. Ensure TV and phone are on the same Wi-Fi and LG Connect Apps is allowed."
-            )
+            val message = if (isFirstConnection) {
+                "Không thể kết nối LG TV.\n\n" +
+                    "VUI LÒNG kiểm tra:\n" +
+                    "1. TV và điện thoại cùng mạng Wi-Fi\n" +
+                    "2. Trên TV: Cài đặt > Kết nối > LG Connect Apps > Bật\n" +
+                    "3. Nếu có thông báo trên TV, hãy nhấn CHẤP NHẬN\n" +
+                    "4. Thử kết nối lại sau khi bật cài đặt"
+            } else {
+                "Mất kết nối LG TV. Vui lòng thử lại."
+            }
+            _connectionState.value = ConnectionState.Error(message)
             return
         }
 
@@ -247,7 +273,7 @@ class LgWebOsRepository(private val context: Context) : TvRemoteRepository {
         val attemptId = ++activeAttemptId
         val connectedDevice = device.copy(port = port)
 
-        Log.d(TAG, "Trying LG connection $url")
+        Log.d(TAG, "Trying LG connection $url (first=$isFirstConnection)")
 
         webSocket = client.newWebSocket(
             Request.Builder().url(url).build(),
@@ -263,7 +289,7 @@ class LgWebOsRepository(private val context: Context) : TvRemoteRepository {
 
                 override fun onMessage(webSocket: WebSocket, text: String) {
                     if (attemptId != activeAttemptId) return
-                    Log.d(TAG, "LG RX: $text")
+                    Log.d(TAG, "LG RX: ${text.take(200)}")
 
                     runCatching {
                         val json = gson.fromJson(text, JsonObject::class.java)
@@ -300,13 +326,26 @@ class LgWebOsRepository(private val context: Context) : TvRemoteRepository {
                             }
 
                             type == "error" -> {
-                                val error = json.get("error")?.asString ?: "Unknown pairing error"
+                                val errorCode = json.get("error")?.asString ?: "Unknown"
                                 if (id == "req_register") {
-                                    _connectionState.value = ConnectionState.Error("LG pairing rejected: $error")
+                                    val friendlyMessage = when {
+                                        errorCode.contains("403", ignoreCase = true) ||
+                                        errorCode.contains("denied", ignoreCase = true) ||
+                                        errorCode.contains("reject", ignoreCase = true) ->
+                                            "TV từ chối kết nối.\n\nHãy nhấn 'Chấp nhận' trên TV khi có thông báo yêu cầu kết nối."
+                                        errorCode.contains("timeout", ignoreCase = true) ->
+                                            "Hết thời gian chờ ghép nối.\n\nVui lòng nhấn 'Chấp nhận' trên TV trong vòng 30 giây."
+                                        else ->
+                                            "Lỗi ghép nối LG: $errorCode\n\nĐảm bảo 'LG Connect Apps' đã được bật trong cài đặt TV."
+                                    }
+                                    _connectionState.value = ConnectionState.Error(friendlyMessage)
                                 } else {
-                                    // Deliver error to pending request
                                     pendingRequests.remove(id)?.invoke(null)
                                 }
+                            }
+
+                            type == "hello" -> {
+                                // Connection acknowledged, registration payload will follow
                             }
                         }
                     }
@@ -323,7 +362,16 @@ class LgWebOsRepository(private val context: Context) : TvRemoteRepository {
                     } else if (connectionEstablished) {
                         scheduleReconnect(device)
                     } else {
-                        _connectionState.value = ConnectionState.Error("Connection failed: $message")
+                        val friendlyMessage = if (isFirstConnection && savedClientKey == null) {
+                            "Không thể kết nối LG TV.\n\n" +
+                                "VUI LÒNG kiểm tra:\n" +
+                                "1. TV và điện thoại cùng mạng Wi-Fi\n" +
+                                "2. Trên TV: Cài đặt > Kết nối > LG Connect Apps > Bật\n" +
+                                "3. Nếu có thông báo trên TV, hãy nhấn CHẤP NHẬN"
+                        } else {
+                            "Lỗi kết nối: $message"
+                        }
+                        _connectionState.value = ConnectionState.Error(friendlyMessage)
                     }
                 }
 
@@ -343,7 +391,7 @@ class LgWebOsRepository(private val context: Context) : TvRemoteRepository {
     }
 
     private fun sendRegisterPayload(ws: WebSocket, ip: String) {
-        val clientKey = prefs.getString("lg_key_$ip", null)
+        val clientKey = savedClientKey
         val permissions = JsonArray().apply {
             add("LAUNCH")
             add("LAUNCH_WEBAPP")
@@ -431,47 +479,30 @@ class LgWebOsRepository(private val context: Context) : TvRemoteRepository {
         if (pointer != null) {
             pointer.send("type:button\nname:$name\n\n")
         } else {
-            // Fallback: send via main WebSocket using button request
-            val socket = webSocket
-            if (socket != null) {
-                socket.send(
-                    JsonObject().apply {
-                        addProperty("type", "request")
-                        addProperty("id", "req_btn_${reqId++}")
-                        addProperty("uri", "ssap://com.webos.service.networkinput/getPointerInputSocket")
-                    }.toString()
-                )
-                // Also send via pointer command format on main socket as immediate action
-                sendPointerCommand(name)
-            } else {
-                Log.w(TAG, "LG: no socket available for $name")
-            }
-        }
-    }
-
-    private fun sendPointerCommand(name: String) {
-        val pointer = pointerSocket
-        if (pointer != null) {
-            pointer.send("type:button\nname:$name\n\n")
-        } else {
-            Log.w(TAG, "LG pointer socket missing for $name, using click via main socket")
-            // Send as click via main WebSocket
+            // Fallback via main WebSocket - some actions need specific URIs
             val clickUri = when (name) {
                 "ENTER" -> "ssap://com.webos.service.ime/sendEnterKey"
                 "DELETE", "BACKSPACE" -> "ssap://com.webos.service.ime/deleteCharacters"
+                "HOME" -> "ssap://com.webos.service.ime/sendHomeKey"
                 else -> null
             }
+
             if (clickUri != null) {
                 sendUriRequest(clickUri)
             } else {
-                // Generic button press via main socket
-                webSocket?.send(
-                    JsonObject().apply {
-                        addProperty("type", "request")
-                        addProperty("id", "req_${reqId++}")
-                        addProperty("uri", "ssap://com.webos.service.networkinput/getPointerInputSocket")
-                    }.toString()
-                )
+                // Generic pointer socket request
+                val socket = webSocket
+                if (socket != null) {
+                    socket.send(
+                        JsonObject().apply {
+                            addProperty("type", "request")
+                            addProperty("id", "req_btn_${reqId++}")
+                            addProperty("uri", "ssap://com.webos.service.networkinput/getPointerInputSocket")
+                        }.toString()
+                    )
+                } else {
+                    Log.w(TAG, "LG: no socket available for $name")
+                }
             }
         }
     }
@@ -501,7 +532,7 @@ class LgWebOsRepository(private val context: Context) : TvRemoteRepository {
     private fun scheduleReconnect(device: TvDevice) {
         if (manualDisconnect) return
         if (reconnectAttempts >= MAX_RECONNECT_ATTEMPTS) {
-            _connectionState.value = ConnectionState.Error("Lost connection to LG TV.")
+            _connectionState.value = ConnectionState.Error("Mất kết nối LG TV. Vui lòng kết nối lại.")
             return
         }
 
