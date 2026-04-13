@@ -219,19 +219,7 @@ fun ScanScreen(viewModel: MainViewModel, onConnected: () -> Unit, connectionStat
                         Spacer(Modifier.height(12.dp))
 
                         // Connect button
-                        Button(
-                            onClick = {
-                                val ip = ipInput.trim()
-                                val port = portInput.filter { it.isDigit() }.toIntOrNull() ?: 0
-                                if (ip.isNotBlank()) {
-                                    viewModel.connectToIp(ip, port, selectedBrand)
-                                }
-                            },
-                            modifier = Modifier.fillMaxWidth(),
-                            colors = ButtonDefaults.buttonColors(
-                                containerColor = CyanAccent,
-                                contentColor = NavyBackground
-                            )
+
                         ) {
                             Icon(Icons.Default.Cast, contentDescription = null, modifier = Modifier.size(18.dp))
                             Spacer(Modifier.width(8.dp))
@@ -243,18 +231,7 @@ fun ScanScreen(viewModel: MainViewModel, onConnected: () -> Unit, connectionStat
 
             item { Spacer(Modifier.height(80.dp)) }
         }
-    }
-}
 
-@Composable
-fun RadarScanSection(isScanning: Boolean, onScan: () -> Unit) {
-    val infiniteTransition = rememberInfiniteTransition(label = "radar")
-    val scale by infiniteTransition.animateFloat(
-        initialValue = 0.5f, targetValue = 2f,
-        animationSpec = infiniteRepeatable(
-            animation = tween(2000, easing = LinearEasing),
-            repeatMode = RepeatMode.Restart
-        ),
         label = "scale"
     )
     val alpha by infiniteTransition.animateFloat(
@@ -320,6 +297,20 @@ fun RadarScanSection(isScanning: Boolean, onScan: () -> Unit) {
     }
 }
 
+    }
+}
+
+@Composable
+fun RadarScanSection(isScanning: Boolean, onScan: () -> Unit) {
+    val infiniteTransition = rememberInfiniteTransition(label = "radar")
+    val scale by infiniteTransition.animateFloat(
+        initialValue = 0.5f, targetValue = 2f,
+        animationSpec = infiniteRepeatable(
+            animation = tween(2000, easing = LinearEasing),
+            repeatMode = RepeatMode.Restart
+        ),
+
+        
 @Composable
 fun TvDeviceCard(device: TvDevice, isConnected: Boolean = false, onClick: () -> Unit) {
     val pulse = rememberInfiniteTransition(label = "card_pulse")
