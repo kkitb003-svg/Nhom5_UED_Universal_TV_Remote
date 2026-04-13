@@ -1,0 +1,39 @@
+name: Pull Request Policy
+
+on:
+  pull_request:
+    branches:
+      - main
+      - develop
+
+jobs:
+  validate-pr-flow:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Validate source and target branches
+        env:
+          BASE_REF: ${{ github.base_ref }}
+          HEAD_REF: ${{ github.head_ref }}
+        run: |
+          echo "Base branch: $BASE_REF"
+          echo "Head branch: $HEAD_REF"
+
+          if [ "$BASE_REF" = "develop" ]; then
+            if ! echo "$HEAD_REF" | grep -Eq '^feature\/[a-z0-9-]+-[A-Za-z0-9._-]+$'; then
+              echo "Feature branches merged into develop must follow feature/[feature-name]-[student-name]."
+              exit 1
+            fi
+            exit 0
+          fi
+
+          if [ "$BASE_REF" = "main" ]; then
+            if [ "$HEAD_REF" != "develop" ]; then
+              echo "Only develop can be merged into main."
+              exit 1
+            fi
+            exit 0
+          fi
+
+          echo "Pull Requests must target either develop or main."
+          exit 1

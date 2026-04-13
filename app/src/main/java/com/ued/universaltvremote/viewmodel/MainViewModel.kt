@@ -16,6 +16,7 @@ import com.ued.universaltvremote.network.TvDiscoveryService
 import com.ued.universaltvremote.network.TvRemoteRepository
 import com.ued.universaltvremote.network.TvRepositoryFactory
 import com.ued.universaltvremote.util.WakeOnLanUtil
+import com.ued.universaltvremote.util.parseManualTvAddress
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -263,26 +264,42 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         _snackbarMessage.value = null
     }
 
-    fun connectToIp(ipInput: String, port: Int = 0, brand: TvBrand = TvBrand.UNKNOWN) {
-        val ip = ipInput.trim()
-        if (ip.isBlank()) return
-        val resolvedBrand = if (brand != TvBrand.UNKNOWN) brand else TvBrand.ANDROID_TV
-        val resolvedPort = if (port > 0) port else 0
+    fun connectToIp(ipInput: String, port: Int = 0, brand: TvBrand = TvBrand.UNKNOWN): Boolean {
+        val parsedAddress = parseManualTvAddress(ipInput)
+        if (parsedAddress == null) {
+            showSnackbar("Please enter a valid TV address")
+            return false
+        }
+
+        val ip = parsedAddress.host
+        val parsedPort = parsedAddress.port
+        val resolvedPort: Int = when {
+            port in 1..65535 -> port
+            parsedPort != null && parsedPort in 1..65535 -> parsedPort
+            port != 0 -> {
+                showSnackbar("Port must be between 1 and 65535")
+                return false
+            }
+            else -> 0
+        }
+        val resolvedBrand = when {
+            brand != TvBrand.UNKNOWN -> brand
+            resolvedPort > 0 -> inferBrandFromPort(resolvedPort)
+            else -> TvBrand.UNKNOWN
+        }
         connect(TvDevice(name = "TV ($ip)", ip = ip, port = resolvedPort, brand = resolvedBrand))
+        return true
     }
 
-    fun openUrlOnTv(url: String): Boolean {
+    suspend fun openUrlOnTv(url: String): Boolean {
         if (connectionState.value !is ConnectionState.Connected) {
             showSnackbar("TV chưa kết nối")
             return false
         }
 
-        var success = false
-        runCatching {
-            kotlinx.coroutines.runBlocking {
-                success = repository?.openUrlViaBrowser(url) == true
-            }
-        }
+        val success = runCatching {
+            repository?.openUrlViaBrowser(url) == true
+        }.getOrDefault(false)
         if (!success) {
             showSnackbar("TV này không hỗ trợ mở URL trực tiếp")
         }
@@ -303,6 +320,19 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         char == ' ' -> "KEY_SPACE"
         char == '\n' -> "KEY_ENTER"
         else -> null
+    }
+
+    private fun inferBrandFromPort(port: Int): TvBrand {
+        return when (port) {
+            80 -> TvBrand.SONY
+            3000, 3001 -> TvBrand.LG
+            7345, 9000 -> TvBrand.VIZIO
+            8001, 8002 -> TvBrand.SAMSUNG
+            8008, 8009, 8443, 9001, 5555 -> TvBrand.ANDROID_TV
+            8060 -> TvBrand.ROKU
+            36669 -> TvBrand.VIDAA
+            else -> TvBrand.ANDROID_TV
+        }
     }
 
     private suspend fun resolveDevice(device: TvDevice): TvDevice {
